@@ -1,0 +1,115 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() { return request.auth != null; }
+    function isSelf(uid) { return signedIn() && request.auth.uid == uid; }
+    function isAdmin() {
+      return signedIn() &&
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'admin';
+    }
+    // Subscription ids are "<clientId>_<trainerId>".
+    function isTrainerOf(clientId) {
+      return signedIn() &&
+        exists(/databases/$(database)/documents/subscriptions/$(clientId + '_' + request.auth.uid));
+    }
+
+    //users
+    match /users/{uid} {
+      allow read: if isSelf(uid) || isAdmin() || isTrainerOf(uid);
+      // Self-registration is limited to client / trainer. Admins are set by hand.
+      allow create: if isSelf(uid) && request.resource.data.role in ['client', 'trainer'];
+      allow update: if isSelf(uid) && request.resource.data.role == resource.data.role;
+      allow delete: if isSelf(uid);
+
+      match /logs/{day} {
+        allow read: if isSelf(uid) || isAdmin() || isTrainerOf(uid);
+        allow write: if isSelf(uid);
+      }
+      match /weights/{day} {
+        allow read: if isSelf(uid) || isAdmin() || isTrainerOf(uid);
+        allow write: if isSelf(uid);
+      }
+    }
+
+    // trainers
+    match /trainers/{uid} {
+      allow read: if signedIn();
+      allow create: if isAdmin() ||
+        (isSelf(uid) && request.resource.data.verified == false);
+      allow update: if isAdmin()
+        // trainer edits own profile but cannot self-verify or change ratings
+        || (isSelf(uid) && !request.resource.data.diff(resource.data).affectedKeys()
+              .hasAny(['verified', 'rating', 'ratingCount']))
+        // any signed-in client may refresh the aggregate rating after reviewing
+        || (signedIn() && request.resource.data.diff(resource.data).affectedKeys()
+              .hasOnly(['rating', 'ratingCount']));
+      allow delete: if isSelf(uid) || isAdmin();
+    }
+
+    match /reviews/{id} {
+      allow read: if signedIn();
+      allow create, update: if signedIn()
+        && request.resource.data.clientId == request.auth.uid
+        && id == request.resource.data.trainerId + '_' + request.auth.uid
+        && request.resource.data.rating is int
+        && request.resource.data.rating >= 1 && request.resource.data.rating <= 5;
+    }
+
+    // subscriptions
+    match /subscriptions/{id} {
+      allow read: if isAdmin() || (signedIn() &&
+        (resource.data.clientId == request.auth.uid || resource.data.trainerId == request.auth.uid));
+      allow create: if signedIn()
+        && request.resource.data.clientId == request.auth.uid
+        && id == request.auth.uid + '_' + request.resource.data.trainerId;
+      allow update, delete: if signedIn() &&
+        (resource.data.clientId == request.auth.uid || resource.data.trainerId == request.auth.uid);
+    }
+
+    //plans
+    // Clients only ever see APPROVED plans: the core safety rule of the app.
+    match /plans/{id} {
+      allow read: if isAdmin()
+        || (signedIn() && resource.data.trainerId == request.auth.uid)
+        || (signedIn() && resource.data.clientId == request.auth.uid
+            && resource.data.status == 'approved');
+
+      allow create: if signedIn()
+        && request.resource.data.trainerId == request.auth.uid
+        && request.resource.data.status in ['draft', 'pending'];
+
+      allow update: if
+        // trainer edits own draft / rejected plan and (re)submits it
+        (signedIn() && resource.data.trainerId == request.auth.uid
+          && resource.data.status in ['draft', 'rejected']
+          && request.resource.data.trainerId == request.auth.uid
+          && request.resource.data.status in ['draft', 'pending'])
+        // admin reviews a pending plan
+        || (isAdmin() && resource.data.status == 'pending'
+          && request.resource.data.status in ['approved', 'rejected']
+          && request.resource.data.diff(resource.data).affectedKeys()
+               .hasOnly(['status', 'adminNote', 'reviewedAt']));
+
+      allow delete: if signedIn() && resource.data.trainerId == request.auth.uid
+        && resource.data.status in ['draft', 'rejected'];
+    }
+
+    //chat
+    match /chats/{chatId} {
+      allow read: if signedIn() && request.auth.uid in resource.data.participants;
+      allow create: if signedIn() && request.auth.uid in request.resource.data.participants;
+      allow update: if signedIn() && request.auth.uid in resource.data.participants;
+
+      match /messages/{msgId} {
+        allow read: if signedIn() &&
+          request.auth.uid in get(/databases/$(database)/documents/chats/$(chatId)).data.participants;
+        allow create: if signedIn()
+          && request.resource.data.senderId == request.auth.uid
+          && request.auth.uid in get(/databases/$(database)/documents/chats/$(chatId)).data.participants
+          && request.resource.data.text is string
+          && request.resource.data.text.size() <= 1000;
+      }
+    }
+  }
+}
